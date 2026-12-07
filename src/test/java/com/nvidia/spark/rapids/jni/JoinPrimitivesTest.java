@@ -358,6 +358,55 @@ public class JoinPrimitivesTest {
   // =============================================================================
 
   @Test
+  void testRangeInnerJoinUsesStrictBoundsAndPreservesOrientation() {
+    int[] largeKeys = new int[4096];
+    Arrays.fill(largeKeys, 9);
+    largeKeys[0] = 1;
+    largeKeys[1] = 1;
+    long[] largeValues = new long[largeKeys.length];
+    largeValues[0] = Long.MIN_VALUE;
+    largeValues[1] = Long.MAX_VALUE;
+
+    int[] smallKeys = new int[128];
+    smallKeys[0] = 1;
+    smallKeys[1] = 1;
+    long[] smallValues = new long[smallKeys.length];
+    smallValues[0] = Long.MIN_VALUE;
+    smallValues[1] = Long.MAX_VALUE;
+
+    try (ColumnVector lk = ColumnVector.fromInts(largeKeys);
+         ColumnVector rk = ColumnVector.fromInts(smallKeys);
+         ColumnVector lv = ColumnVector.fromLongs(largeValues);
+         ColumnVector rv = ColumnVector.fromLongs(smallValues);
+         Table leftKeys = new Table(lk);
+         Table rightKeys = new Table(rk);
+         Table left = new Table(lv);
+         Table right = new Table(rv);
+         CompiledExpression less = new BinaryOperation(BinaryOperator.LESS,
+             new ColumnReference(0, TableReference.LEFT),
+             new ColumnReference(0, TableReference.RIGHT)).compile();
+         CompiledExpression greater = new BinaryOperation(BinaryOperator.GREATER,
+             new ColumnReference(0, TableReference.LEFT),
+             new ColumnReference(0, TableReference.RIGHT)).compile()) {
+      GatherMap[] normal = JoinPrimitives.tryRangeInnerJoin(leftKeys, rightKeys,
+          left, right, less);
+      assertNotNull(normal);
+      try (GatherMap leftMap = normal[0]; GatherMap rightMap = normal[1]) {
+        assertGatherMapPairs(normal, largeKeys.length, smallKeys.length,
+            pairSet(pair(0, 1)), "strict less-than");
+      }
+
+      GatherMap[] reversed = JoinPrimitives.tryRangeInnerJoin(rightKeys, leftKeys,
+          right, left, greater);
+      assertNotNull(reversed);
+      try (GatherMap leftMap = reversed[0]; GatherMap rightMap = reversed[1]) {
+        assertGatherMapPairs(reversed, smallKeys.length, largeKeys.length,
+            pairSet(pair(1, 0)), "strict greater-than, flipped build side");
+      }
+    }
+  }
+
+  @Test
   void testFilterGatherMapsByAST() {
     // Start with an equality join, then filter by AST
     // Keys: {1, 2, 3} join {1, 2, 3} -> all match

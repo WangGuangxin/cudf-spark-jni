@@ -22,6 +22,8 @@
 #include <cudf/ast/expressions.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/join/hash_join.hpp>
+#include <cudf/copying.hpp>
+#include <cudf/sorting.hpp>
 #include <cudf/join/sort_merge_join.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_device_view.cuh>
@@ -43,9 +45,11 @@
 #include <thrust/iterator/zip_iterator.h>
 #include <thrust/remove.h>
 #include <thrust/sort.h>
+#include <thrust/scan.h>
 #include <thrust/unique.h>
 
 #include <limits>
+#include <optional>
 
 namespace spark_rapids_jni {
 
@@ -590,6 +594,166 @@ std::unique_ptr<cudf::column> get_matched_rows(cudf::device_span<cudf::size_type
                      result_data[idx] = true;
                    });
 
+  return result;
+}
+
+namespace {
+using join_index = cudf::size_type;
+using joined_indices = std::pair<rmm::device_uvector<join_index>, rmm::device_uvector<join_index>>;
+
+__device__ join_index stop_at(join_index lo, join_index hi, int32_t key, int64_t value,
+                             int32_t const* keys, int64_t const* values, bool after_equal)
+{
+  while (lo < hi) {
+    auto const mid = lo + (hi - lo) / 2;
+    bool const before_stop = keys[mid] < key ||
+      (keys[mid] == key && (values[mid] < value || (after_equal && values[mid] == value)));
+    if (before_stop) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  return lo;
+}
+
+__global__ void find_join_ranges(join_index left_rows,
+                                 join_index right_rows,
+                                 int32_t const* left_keys,
+                                 int32_t const* right_keys,
+                                 int64_t const* left_values,
+                                 int64_t const* right_values,
+                                 bool left_less,
+                                 join_index* begins,
+                                 int64_t* counts)
+{
+  for (auto i = cuda::gpu_thread.index_as<int64_t>(cuda::grid).x; i < left_rows;
+       i += cuda::gpu_thread.dims_as<int64_t>(cuda::grid).x) {
+    auto const key = left_keys[i];
+    auto const value = left_values[i];
+    auto const first = left_less ? value : cuda::std::numeric_limits<int64_t>::min();
+    auto const last = left_less ? cuda::std::numeric_limits<int64_t>::max() : value;
+    auto const begin = stop_at(0, right_rows, key, first, right_keys, right_values, left_less);
+    auto const end = stop_at(begin, right_rows, key, last, right_keys, right_values, left_less);
+    begins[i] = begin;
+    counts[i] = end - begin;
+  }
+}
+
+__global__ void expand_join_ranges(join_index left_rows,
+                                   join_index const* begins,
+                                   int64_t const* offsets,
+                                   join_index const* sorted_right_order,
+                                   join_index* left_indices,
+                                   join_index* right_indices)
+{
+  constexpr int warp_size = 32;
+  auto const global_thread = cuda::gpu_thread.index_as<int64_t>(cuda::grid).x;
+  auto const warps = cuda::gpu_thread.dims_as<int64_t>(cuda::grid).x / warp_size;
+  auto const lane = global_thread % warp_size;
+  for (auto row = global_thread / warp_size; row < left_rows; row += warps) {
+    auto const output = offsets[row];
+    auto const count = offsets[row + 1] - output;
+    auto const start = begins[row];
+    for (auto i = static_cast<int64_t>(lane); i < count; i += warp_size) {
+      left_indices[output + i] = row;
+      right_indices[output + i] = sorted_right_order[start + i];
+    }
+  }
+}
+
+std::optional<joined_indices> ordered_range_join(cudf::column_view const& left_key,
+                                                 cudf::column_view const& right_key,
+                                                 cudf::column_view const& left_value,
+                                                 cudf::column_view const& right_value,
+                                                 bool left_less,
+                                                 cuda::stream_ref stream)
+{
+  auto const mr = cudf::get_current_device_resource_ref();
+  auto const right = cudf::table_view{{right_key, right_value}};
+  auto const order = cudf::sorted_order(right, {}, {}, stream, mr);
+  auto const sorted = cudf::gather(right, order->view(), cudf::out_of_bounds_policy::DONT_CHECK,
+                                    stream, mr);
+  auto const sorted_view = sorted->view();
+  auto const rows = left_key.size();
+  auto const count_size = static_cast<std::size_t>(rows) + 1;
+  rmm::device_uvector<join_index> starts(rows, stream, mr);
+  rmm::device_uvector<int64_t> counts(count_size, stream, mr);
+  rmm::device_uvector<int64_t> offsets(count_size, stream, mr);
+
+  constexpr int threads = 256;
+  int const blocks = cuda::std::min(1024, 1 + (rows - 1) / threads);
+  find_join_ranges<<<blocks, threads, 0, stream.get()>>>(
+    rows, right_key.size(), left_key.begin<int32_t>(), sorted_view.column(0).begin<int32_t>(),
+    left_value.begin<int64_t>(), sorted_view.column(1).begin<int64_t>(), left_less, starts.data(),
+    counts.data());
+  CUDF_CUDA_TRY(cudaPeekAtLastError());
+  CUDF_CUDA_TRY(cudaMemsetAsync(counts.data() + rows, 0, sizeof(int64_t), stream.get()));
+  thrust::exclusive_scan(rmm::exec_policy_nosync(stream, mr), counts.begin(), counts.end(),
+                         offsets.begin(), int64_t{0});
+  auto const total = offsets.element(rows, stream);
+  if (total > cuda::std::numeric_limits<join_index>::max()) { return std::nullopt; }
+
+  rmm::device_uvector<join_index> left_indices(total, stream, mr);
+  rmm::device_uvector<join_index> right_indices(total, stream, mr);
+  if (total > 0) {
+    int const warp_blocks = cuda::std::min(1024, 1 + (rows - 1) / (threads / 32));
+    expand_join_ranges<<<warp_blocks, threads, 0, stream.get()>>>(
+      rows, starts.data(), offsets.data(), order->view().begin<join_index>(), left_indices.data(),
+      right_indices.data());
+    CUDF_CUDA_TRY(cudaPeekAtLastError());
+  }
+  return joined_indices{std::move(left_indices), std::move(right_indices)};
+}
+}  // namespace
+
+std::optional<joined_indices> try_range_inner_join(cudf::table_view const& left_keys,
+                                                   cudf::table_view const& right_keys,
+                                                   cudf::table_view const& left_table,
+                                                   cudf::table_view const& right_table,
+                                                   cudf::ast::expression const& predicate)
+{
+  if (left_keys.num_columns() != 1 || right_keys.num_columns() != 1 ||
+      left_keys.num_rows() < 128 || right_keys.num_rows() < 128 ||
+      cuda::std::max(left_keys.num_rows(), right_keys.num_rows()) < 4096) {
+    return std::nullopt;
+  }
+  using cudf::ast::ast_operator;
+  using cudf::ast::column_reference;
+  using cudf::ast::table_reference;
+  auto const* op = dynamic_cast<cudf::ast::operation const*>(&predicate);
+  if (op == nullptr || (op->get_operator() != ast_operator::LESS &&
+                        op->get_operator() != ast_operator::GREATER)) {
+    return std::nullopt;
+  }
+  auto const& args = op->get_operands();
+  auto const* less = dynamic_cast<column_reference const*>(&args[0].get());
+  auto const* more = dynamic_cast<column_reference const*>(&args[1].get());
+  if (op->get_operator() == ast_operator::GREATER) { std::swap(less, more); }
+  if (less == nullptr || more == nullptr || less->get_table_source() == more->get_table_source()) {
+    return std::nullopt;
+  }
+  bool const left_less = less->get_table_source() == table_reference::LEFT &&
+                         more->get_table_source() == table_reference::RIGHT;
+  if (!left_less && !(less->get_table_source() == table_reference::RIGHT &&
+                       more->get_table_source() == table_reference::LEFT)) {
+    return std::nullopt;
+  }
+  auto const& lkey = left_keys.column(0);
+  auto const& rkey = right_keys.column(0);
+  auto const& lval = left_table.column((left_less ? less : more)->get_column_index());
+  auto const& rval = right_table.column((left_less ? more : less)->get_column_index());
+  if (lkey.type().id() != cudf::type_id::INT32 || rkey.type().id() != cudf::type_id::INT32 ||
+      lval.type().id() != cudf::type_id::INT64 || rval.type().id() != cudf::type_id::INT64 ||
+      lkey.has_nulls() || rkey.has_nulls() || lval.has_nulls() || rval.has_nulls()) {
+    return std::nullopt;
+  }
+  auto const stream = cudf::get_default_stream();
+  if (rkey.size() <= lkey.size()) {
+    return ordered_range_join(lkey, rkey, lval, rval, left_less, stream);
+  }
+  auto result = ordered_range_join(rkey, lkey, rval, lval, !left_less, stream);
+  if (result) { std::swap(result->first, result->second); }
   return result;
 }
 
