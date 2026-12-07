@@ -38,6 +38,21 @@ public class JoinPrimitives {
   }
 
   /**
+   * Returns gather maps for a supported conditional inner join, or null to request the
+   * general join implementation. The caller owns both gather maps on success.
+   */
+  public static GatherMap[] tryRangeInnerJoin(Table leftKeys, Table rightKeys,
+                                               Table left, Table right,
+                                               CompiledExpression condition) {
+    long[] result = nativeTryRangeInnerJoin(leftKeys.getNativeView(), rightKeys.getNativeView(),
+        left.getNativeView(), right.getNativeView(), condition.getNativeHandle());
+    return result == null ? null : gatherMapsFromJNI(result);
+  }
+
+  private static native long[] nativeTryRangeInnerJoin(long leftKeys, long rightKeys, long left,
+                                                      long right, long condition);
+
+  /**
    * Helper to convert gather map data from JNI to GatherMap array
    */
   private static GatherMap[] gatherMapsFromJNI(long[] gatherMapData) {

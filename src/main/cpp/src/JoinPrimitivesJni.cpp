@@ -26,6 +26,13 @@
 #include <rmm/device_uvector.hpp>
 
 #include <bit>
+#include <optional>
+
+namespace spark_rapids_jni {
+std::optional<std::pair<rmm::device_uvector<cudf::size_type>, rmm::device_uvector<cudf::size_type>>>
+try_range_inner_join(cudf::table_view const&, cudf::table_view const&, cudf::table_view const&,
+                     cudf::table_view const&, cudf::ast::expression const&);
+}
 
 namespace {
 
@@ -88,6 +95,25 @@ cudf::device_span<cudf::size_type const> wrap_buffer_as_span(void* buffer_addres
 }  // anonymous namespace
 
 extern "C" {
+
+JNIEXPORT jlongArray JNICALL
+Java_com_nvidia_spark_rapids_jni_JoinPrimitives_nativeTryRangeInnerJoin(
+  JNIEnv* env, jclass, jlong left_keys, jlong right_keys, jlong left, jlong right, jlong condition)
+{
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    auto const view = [](jlong handle) -> cudf::table_view const& {
+      return *std::bit_cast<cudf::table_view const*>(handle);
+    };
+    auto const* expr = std::bit_cast<cudf::jni::ast::compiled_expr const*>(condition);
+    auto result = spark_rapids_jni::try_range_inner_join(
+      view(left_keys), view(right_keys), view(left), view(right), expr->get_top_expression());
+    return result ? gather_maps_to_java(env, std::move(*result)) : nullptr;
+  }
+  JNI_CATCH(env, nullptr);
+}
+
 
 // =============================================================================
 // BASIC EQUALITY JOINS (Sort-Merge and Hash)
