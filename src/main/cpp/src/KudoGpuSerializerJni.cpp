@@ -35,8 +35,14 @@ Java_com_nvidia_spark_rapids_jni_kudo_KudoGpuSerializer_splitAndSerializeToDevic
     cudf::jni::native_jintArray const n_splits(env, j_splits);
     std::vector<cudf::size_type> splits = n_splits.to_vector<int>();
 
-    auto [split_result, split_meta] = cudf_spark_jni::shuffle_split(
-      *table, splits, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+    auto [split_result, split_meta] =
+      cudf_spark_jni::shuffle_split(*table,
+                                    splits,
+                                    cudf::get_default_stream(),
+                                    cudf::get_current_device_resource_ref(),
+                                    false,
+                                    false);
+    (void)split_meta;
 
     // The following code is ugly. We need to return two device buffers to java, but
     // there is no good way to do this. For this we return three values for each buffer.

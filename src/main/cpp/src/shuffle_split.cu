@@ -802,7 +802,9 @@ shuffle_split_metadata compute_metadata(cudf::table_view const& input,
 shuffle_split_output shuffle_split(cudf::table_view const& input,
                                    std::vector<size_type> const& splits,
                                    cuda::stream_ref stream,
-                                   cuda::mr::device_resource_ref mr)
+                                   cuda::mr::device_resource_ref mr,
+                                   bool sync_on_exit,
+                                   bool need_metadata)
 {
   SRJ_FUNC_RANGE();
 
@@ -816,7 +818,8 @@ shuffle_split_output shuffle_split(cudf::table_view const& input,
                  0);
     return {shuffle_split_result{std::make_unique<rmm::device_buffer>(0, stream, mr),
                                  std::move(empty_offsets)},
-            shuffle_split_metadata{compute_metadata(input, 0)}};
+            need_metadata ? shuffle_split_metadata{compute_metadata(input, 0)}
+                          : shuffle_split_metadata{}};
   }
   if (splits.size() > 0) {
     JNI_EXPECTS(splits.back() <= input.column(0).size(),
@@ -1170,9 +1173,10 @@ shuffle_split_output shuffle_split(cudf::table_view const& input,
 
   // do this before the synchronize to take advantage of any gpu time we can overlap with (this
   // function only uses the cpu).
-  auto metadata = compute_metadata(input, total_flattened_columns);
+  auto metadata =
+    need_metadata ? compute_metadata(input, total_flattened_columns) : shuffle_split_metadata{};
 
-  stream.sync();
+  if (sync_on_exit) { stream.sync(); }
   return {shuffle_split_result{std::make_unique<rmm::device_buffer>(std::move(dst_buf)),
                                std::move(d_partition_offsets)},
           std::move(metadata)};

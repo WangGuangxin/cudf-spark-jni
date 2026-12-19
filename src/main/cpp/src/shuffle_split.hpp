@@ -146,7 +146,9 @@ struct shuffle_split_output {
 shuffle_split_output shuffle_split(cudf::table_view const& input,
                                    std::vector<cudf::size_type> const& splits,
                                    cuda::stream_ref stream,
-                                   cuda::mr::device_resource_ref mr);
+                                   cuda::mr::device_resource_ref mr,
+                                   bool sync_on_exit  = true,
+                                   bool need_metadata = true);
 
 /**
  * @brief Buffer slice representing a portion of the shared allocated buffer
