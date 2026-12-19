@@ -21,8 +21,11 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/row_operator/hashing.cuh>
+#include <cudf/detail/utilities/cuda.cuh>
+#include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/table/table_device_view.cuh>
+#include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/exec_policy.hpp>
@@ -194,6 +197,122 @@ void check_hash_compatibility(cudf::table_view const& input)
   }
 }
 
+enum class fast_murmur_col_kind : uint8_t {
+  NONE = 0,
+  B4   = 1,
+  DEC4 = 2,
+  B8   = 3,
+};
+
+struct fast_murmur_col_desc {
+  void const* data;
+  cudf::bitmask_type const* null_mask;
+  cudf::size_type offset;
+  fast_murmur_col_kind kind;
+};
+
+fast_murmur_col_kind classify_fast_murmur_col(cudf::column_view const& col)
+{
+  switch (col.type().id()) {
+    case cudf::type_id::INT32:
+    case cudf::type_id::UINT32:
+    case cudf::type_id::TIMESTAMP_DAYS: return fast_murmur_col_kind::B4;
+    case cudf::type_id::DECIMAL32: return fast_murmur_col_kind::DEC4;
+    case cudf::type_id::INT64:
+    case cudf::type_id::UINT64:
+    case cudf::type_id::DECIMAL64:
+    case cudf::type_id::TIMESTAMP_SECONDS:
+    case cudf::type_id::TIMESTAMP_MILLISECONDS:
+    case cudf::type_id::TIMESTAMP_MICROSECONDS:
+    case cudf::type_id::TIMESTAMP_NANOSECONDS:
+    case cudf::type_id::DURATION_SECONDS:
+    case cudf::type_id::DURATION_MILLISECONDS:
+    case cudf::type_id::DURATION_MICROSECONDS:
+    case cudf::type_id::DURATION_NANOSECONDS: return fast_murmur_col_kind::B8;
+    default: return fast_murmur_col_kind::NONE;
+  }
+}
+
+fast_murmur_col_desc make_fast_murmur_desc(cudf::column_view const& col, fast_murmur_col_kind kind)
+{
+  void const* ptr = (kind == fast_murmur_col_kind::B8)
+                      ? static_cast<void const*>(col.data<uint64_t>())
+                      : static_cast<void const*>(col.data<uint32_t>());
+  return fast_murmur_col_desc{
+    ptr, col.has_nulls() ? col.null_mask() : nullptr, col.offset(), kind};
+}
+
+__device__ __forceinline__ int32_t hash_fast_col(fast_murmur_col_desc const& c,
+                                                 cudf::size_type row,
+                                                 int32_t seed)
+{
+  if (c.null_mask != nullptr && !cudf::bit_is_set(c.null_mask, c.offset + row)) { return seed; }
+  auto const u_seed = static_cast<uint32_t>(seed);
+  switch (c.kind) {
+    case fast_murmur_col_kind::B4: {
+      uint32_t const v = static_cast<uint32_t const*>(c.data)[row];
+      return MurmurHash3_32<uint32_t>{u_seed}(v);
+    }
+    case fast_murmur_col_kind::DEC4: {
+      int32_t const v = static_cast<int32_t const*>(c.data)[row];
+      return MurmurHash3_32<uint64_t>{u_seed}(static_cast<uint64_t>(static_cast<int64_t>(v)));
+    }
+    case fast_murmur_col_kind::B8: {
+      uint64_t const v = static_cast<uint64_t const*>(c.data)[row];
+      return MurmurHash3_32<uint64_t>{u_seed}(v);
+    }
+    default: return seed;
+  }
+}
+
+template <int NumCols, typename OutputTransform>
+__global__ void fast_murmur_hash_kernel(fast_murmur_col_desc c0,
+                                        fast_murmur_col_desc c1,
+                                        cudf::size_type num_rows,
+                                        int32_t seed,
+                                        OutputTransform transform,
+                                        murmur_hash_value_type* out)
+{
+  auto const stride = cudf::detail::grid_1d::grid_stride();
+  for (auto row = cudf::detail::grid_1d::global_thread_id(); row < num_rows; row += stride) {
+    auto const r = static_cast<cudf::size_type>(row);
+    int32_t h    = hash_fast_col(c0, r, seed);
+    if constexpr (NumCols == 2) { h = hash_fast_col(c1, r, h); }
+    out[r] = transform(h);
+  }
+}
+
+template <typename OutputTransform>
+bool try_fast_murmur_hash(cudf::table_view const& input,
+                          uint32_t seed,
+                          OutputTransform transform,
+                          murmur_hash_value_type* out_ptr,
+                          cuda::stream_ref stream)
+{
+  auto const ncols = input.num_columns();
+  if (ncols != 1 && ncols != 2) { return false; }
+  auto const k0 = classify_fast_murmur_col(input.column(0));
+  if (k0 == fast_murmur_col_kind::NONE) { return false; }
+  fast_murmur_col_kind k1 = fast_murmur_col_kind::NONE;
+  if (ncols == 2) {
+    k1 = classify_fast_murmur_col(input.column(1));
+    if (k1 == fast_murmur_col_kind::NONE) { return false; }
+  }
+  auto const num_rows           = input.num_rows();
+  constexpr cudf::size_type blk = 256;
+  auto const grid               = cudf::detail::grid_1d{num_rows, blk, 4}.num_blocks;
+  auto const d0                 = make_fast_murmur_desc(input.column(0), k0);
+  if (ncols == 1) {
+    fast_murmur_hash_kernel<1><<<grid, blk, 0, stream.get()>>>(
+      d0, d0, num_rows, static_cast<int32_t>(seed), transform, out_ptr);
+  } else {
+    auto const d1 = make_fast_murmur_desc(input.column(1), k1);
+    fast_murmur_hash_kernel<2><<<grid, blk, 0, stream.get()>>>(
+      d0, d1, num_rows, static_cast<int32_t>(seed), transform, out_ptr);
+  }
+  return true;
+}
+
 template <typename OutputTransform>
 std::unique_ptr<cudf::column> murmur_hash3_32_impl(cudf::table_view const& input,
                                                    uint32_t seed,
@@ -211,13 +330,18 @@ std::unique_ptr<cudf::column> murmur_hash3_32_impl(cudf::table_view const& input
   // Return early if there's nothing to hash
   if (input.num_columns() == 0 || input.num_rows() == 0) { return output; }
 
+  auto output_view = output->mutable_view();
+  if (try_fast_murmur_hash(
+        input, seed, transform, output_view.data<murmur_hash_value_type>(), stream)) {
+    return output;
+  }
+
   // Lists of structs are not supported
   check_hash_compatibility(input);
 
   bool const nullable = has_nested_nulls(input);
   auto const row_hasher =
     cudf::detail::row::hash::row_hasher(input, stream, cudf::get_current_device_resource_ref());
-  auto output_view = output->mutable_view();
 
   auto const hasher =
     row_hasher.device_hasher<MurmurHash3_32, murmur_device_row_hasher>(nullable, seed);
@@ -249,6 +373,11 @@ std::unique_ptr<cudf::column> murmur_hash3_32_pmod(cudf::table_view const& input
   SRJ_FUNC_RANGE();
   JNI_EXPECTS(num_partitions > 0, "Number of partitions must be positive");
   JNI_EXPECTS(input.num_columns() > 0, "Murmur3 hashing requires at least 1 column of input");
+  if ((num_partitions & (num_partitions - 1)) == 0) {
+    int32_t const mask = num_partitions - 1;
+    return murmur_hash3_32_impl(
+      input, seed, [mask] __device__(int32_t hash) { return hash & mask; }, stream, mr);
+  }
   return murmur_hash3_32_impl(
     input,
     seed,

@@ -70,8 +70,38 @@ struct MurmurHash3_32 {
   template <typename T>
   result_type __device__ inline compute(T const& key) const
   {
-    auto const bytes = cuda::std::bit_cast<cuda::std::array<cuda::std::byte, sizeof(T)>>(key);
-    return compute_bytes(bytes.data(), bytes.size());
+    if constexpr (sizeof(T) == sizeof(uint32_t)) {
+      uint32_t k1 = cuda::std::bit_cast<uint32_t>(key);
+      k1 *= c1;
+      k1 = cudf_spark_jni::rotate_bits_left(k1, rot_c1);
+      k1 *= c2;
+      uint32_t h = m_seed ^ k1;
+      h          = cudf_spark_jni::rotate_bits_left(h, rot_c2);
+      h          = h * 5 + c3;
+      h ^= 4u;
+      return static_cast<result_type>(fmix32(h));
+    } else if constexpr (sizeof(T) == sizeof(uint64_t)) {
+      uint64_t const v = cuda::std::bit_cast<uint64_t>(key);
+      uint32_t k0      = static_cast<uint32_t>(v);
+      k0 *= c1;
+      k0 = cudf_spark_jni::rotate_bits_left(k0, rot_c1);
+      k0 *= c2;
+      uint32_t h = m_seed ^ k0;
+      h          = cudf_spark_jni::rotate_bits_left(h, rot_c2);
+      h          = h * 5 + c3;
+      uint32_t k1 = static_cast<uint32_t>(v >> 32);
+      k1 *= c1;
+      k1 = cudf_spark_jni::rotate_bits_left(k1, rot_c1);
+      k1 *= c2;
+      h ^= k1;
+      h = cudf_spark_jni::rotate_bits_left(h, rot_c2);
+      h = h * 5 + c3;
+      h ^= 8u;
+      return static_cast<result_type>(fmix32(h));
+    } else {
+      auto const bytes = cuda::std::bit_cast<cuda::std::array<cuda::std::byte, sizeof(T)>>(key);
+      return compute_bytes(bytes.data(), bytes.size());
+    }
   }
 
   result_type __device__ inline compute_remaining_bytes(cuda::std::byte const* data,
